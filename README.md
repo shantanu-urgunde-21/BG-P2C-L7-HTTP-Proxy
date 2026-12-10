@@ -2,21 +2,29 @@
 
 **Adaptive L7 load balancing for heterogeneous, time-varying backend pools using only passive proxy signals (`observed RTT` + local `InFlight`).**
 
-This repository provides the production-style Go 1.24+ L7 HTTP reverse proxy, FIFO multi-port backend worker pool, and open-loop Common Random Numbers (CRN) benchmark harness validating the discrete-event simulation (DES) findings from the companion study (`Bandit-Guided-Power-of-d-Choices`).
+This repository provides a Go 1.24+ L7 HTTP reverse proxy, FIFO multi-port backend worker pool, and open-loop Common Random Numbers (CRN) benchmark harness built to test whether the discrete-event simulation (DES) findings from the companion technical study ([`Bandit-Guided-Power-of-d-Choices`](https://github.com/shantanu-urgunde-21/Bandit-Guided-Power-of-d-Choices)) hold under real TCP sockets and HTTP framing.
 
 ---
 
-## Architectural Thesis & Failure Modes Solved
+## Overview & Observed Regimes
 
-Separating **slow-timescale capacity estimation** from **fast-timescale queue balancing** eliminates the tail-latency cliffs of standard L7 balancers without backend cooperation or out-of-band probing:
+Separating **slow-timescale capacity estimation** from **fast-timescale queue balancing** addresses several failure regimes observed in standard L7 load balancers without backend cooperation or out-of-band probing:
 
-| Failure Mode in Current L7 Balancers | Why Existing Policies Break | How BG-P2C Solves It | Quantified Gain (DES & L7 HTTP) |
+| Observed Failure Regime | Mechanism in Existing Policies | BG-P2C Mechanism | Observed Difference (DES & L7 HTTP) |
 | :--- | :--- | :--- | :--- |
-| **1. Multi-node gray failures** (`Uniform P2C`, `Peak EWMA`) | Uniform $d=2$ probing hits slow pairs at rate $\binom{M_{\text{slow}}}{2}/\binom{N}{2}$, overloading slow nodes once $\lambda P_{\text{coll}} \ge \mu_{\text{slow}}^{\text{tot}}$. | Stage 1 samples candidates proportional to learned capacity $\tilde{\mu}_k(t)$ with exploration floor $\gamma$, avoiding slow-pair collisions. | At $10\times$ skew, p99 stays at **$9.83$** (DES) and **$10.47$** (HTTP) while `Uniform` & `Peak EWMA` collapse to **$331$–$1224$**. |
-| **2. Heavy-tail feedback poisoning** (`Peak EWMA`) | Asymmetric latency EWMA jumps immediately on an elephant job, falsely blacklisting fast servers and driving traffic into slow queues. | Passive Regime B proxy $\tilde{X}_{k,n} = \frac{\text{RTT}}{Q_k(t_{\text{arr}})+1}$ averages service durations before inverting once ($\hat{\mu}_k = 1/\hat{s}_k$). | Under Pareto $\alpha=1.5$, HTTP p99 drops **$3.7\times$** vs. `Peak EWMA` (**$84.14$** mean, **$103.01$** med vs. **$307.29$** mean, **$347.13$** med), preserving **$96.44\%$** TCP reuse. |
-| **3. Abrupt degradation & recovery** (`D-Point`, stationary bandits) | Exponential discounting retains stale slow-server history; starving slow servers leaves their estimates outdated after recovery. | Sliding-window tracking (`SW-UCB`) evicts expired slow samples while multiplicative UCB ($\propto \hat{\mu}_k$) boosts under-sampled nodes. | Recovery time drops **$3.2\times$–$8.8\times$** vs. discounted estimators (**$62.3$** vs. **$197.0$–$548.7$** DES; **$64.2$** vs. **$168.6$–$287.1$** HTTP) at **$10.49$** HTTP p99. |
-| **4. Delay-induced herding** (`Pure Bandit` / open-loop) | Deterministic routing dumps arrivals onto one server during completion lag $\Delta$, causing queue oscillations. | Stage 2 probes live $Q_k(t)$ on the $d$ candidates and routes via $\arg\min \frac{Q_k(t)+1}{\hat{\mu}_k(t)}$ using point estimates. | Prevents herding divergence (`PureBandit` DES p99 **$6781.78$**) and preserves sub-11 p99 stability. |
-| **5. Mixed endpoint costs & hot-path cost** (Production L7) | Single per-host latency averages conflate fast and heavy routes; out-of-band probing (`Prequal`) requires backend cooperation. | Keying `D-UCB` per URL path (`r.URL.Path`) separates route costs passively; lock-free `atomic.Pointer` snapshots keep `Pick()` allocation-free. | Mixed-route HTTP p99 drops **$2.9\times$** vs. `Peak EWMA` (**$20.29$** vs. **$59.61$**); `Pick()` takes **$92.2$–$182.9\text{ ns/op}$** (`0 allocs`). |
+| **1. Multi-node slow-set trapping** (`Uniform P2C`, `Peak EWMA`) | Uniform $d=2$ probing hits slow pairs at rate $\binom{M_{\text{slow}}}{2}/\binom{N}{2}$, overloading slow nodes once $\lambda P_{\text{coll}} \ge \mu_{\text{slow}}^{\text{tot}}$. | Stage 1 samples candidates proportional to learned capacity $\tilde{\mu}_k(t)$ with exploration floor $\gamma$, reducing slow-pair collisions. | At $10\times$ skew, p99 stays at **$9.83$** (DES) and **$10.47$** (HTTP) while `Uniform` & `Peak EWMA` grow to **$331$–$1224$**. |
+| **2. Heavy-tail feedback poisoning** (`Peak EWMA`) | Asymmetric latency EWMA jumps immediately on an elephant job, temporarily diverting traffic away from fast servers into slow queues. | Passive Regime B proxy $\tilde{X}_{k,n} = \frac{\text{RTT}}{Q_k(t_{\text{arr}})+1}$ averages service durations before inverting once ($\hat{\mu}_k = 1/\hat{s}_k$). | Under Pareto $\alpha=1.5$, HTTP p99 drops **$3.7\times$** vs. `Peak EWMA` (**$84.14$** mean, **$103.01$** med vs. **$307.29$** mean, **$347.13$** med), preserving **$96.44\%$** TCP reuse. |
+| **3. Abrupt degradation & recovery** (`D-Point`, stationary bandits) | Exponential discounting retains stale slow-server history; starving slow servers leaves their estimates outdated after recovery. | Sliding-window tracking (`SW-UCB`) evicts expired slow samples while multiplicative UCB ($\propto \hat{\mu}_k$) boosts under-sampled nodes. | Recovery time drops **$3.2\times$–$8.8\times$** vs. discounted estimators (**$62.3$** vs. **$197.0$–$548.7$** DES; **$64.2$** vs. **$168.6$–$287.1$** HTTP) at **$10.49$** HTTP p99 (`Uniform`: **$24.3$** HTTP, `32.42` p99). |
+| **4. Delay-induced herding** (`Pure Bandit` / open-loop) | Deterministic routing concentrates arrivals onto one server during completion lag $\Delta$, causing queue oscillations. | Stage 2 probes live $Q_k(t)$ on the $d$ candidates and routes via $\arg\min \frac{Q_k(t)+1}{\hat{\mu}_k(t)}$ using point estimates. | Avoids herding instability (`PureBandit` DES p99 **$6781.78$**) while staying near **$10$**–**$11$** p99 across static/shifted runs. |
+| **5. Mixed endpoint costs & hot-path cost** (L7 routing) | Single per-host latency averages conflate fast and heavy routes; out-of-band probing (`Prequal`) requires backend cooperation. | Keying `D-UCB` per URL path (`r.URL.Path`) separates route costs passively; lock-free `atomic.Pointer` snapshots keep `Pick()` allocation-free. | Mixed-route HTTP p99 drops **$2.9\times$** vs. `Peak EWMA` (**$20.29$** vs. **$59.61$**); `Pick()` takes **$92.2$–$182.9\text{ ns/op}$** (`0 allocs`). |
+
+---
+
+## Theoretical Context
+
+The companion discrete-event simulation and mean-field study ([`Bandit-Guided-Power-of-d-Choices`](https://github.com/shantanu-urgunde-21/Bandit-Guided-Power-of-d-Choices)) establishes two analytical properties tested here over real TCP sockets and Go HTTP framing:
+- **Slow-Set Collision Instability (Proposition 1):** Uniform $d=2$ probing (`UniformP2C` and `PeakEWMAP2C`) becomes unstable whenever $\lambda P_{\text{coll}}(\gamma) \ge \mu_{\text{slow}}^{\text{tot}}$—reproduced in `skew10x` (`414.76` / `331.51` p99 vs. `10.47` for `BG-P2C RegB`).
+- **Mean-Field Fluid Limit (Proposition 2):** At $N \to \infty$ ($5\times$ skew, $\rho=0.80$), `UniformP2C` degrades upward toward `53.54` p99 as without-replacement protection vanishes, while capacity-weighted probing converges downward to `8.85` (`8.96` with $\gamma=0.05$). In this L7 testbed ($N=10$), `BG-P2C (RegB D-UCB)` holds `11.25` p99 under real HTTP/TCP overhead. Effects beyond the $M/M/1$ fluid ODEs—finite-sample estimator variance, heavy-tailed Pareto workloads ($\alpha = 1.5$), mixed `/fast` + `/heavy` route variance, and socket reuse—are evaluated directly below.
 
 ---
 
@@ -45,7 +53,7 @@ All HTTP runs use strict passive Regime B (`1 unit = 20 ms`, `N = 10` persistent
 | :--- | :---: | :---: | :---: | :--- |
 | **DES: $10\times$ Skew** (20 seeds, 95% CI) | $1181.51\pm83.04$ | $1224.37\pm72.03$ | **$9.83\pm0.27$** | Avoids Stage-1 collision cliff |
 | **HTTP: $10\times$ Skew** (3 seeds, `mean ± std`) | $414.76\pm95.27$ | $331.51\pm93.29$ | **$10.47\pm0.91$** | Real TCP/HTTP confirms Proposition 1 collapse |
-| **HTTP: Non-Stationary Shift** (`mean ± std`) | $32.42\pm3.47$ | $19.07\pm1.35$ | **$10.49\pm0.68$** | `SW-UCB` recovers in $64.2$ units vs. $287.1$ (`D-UCB`) |
+| **HTTP: Non-Stationary Shift** (`mean ± std`) | $32.42\pm3.47$ | $19.07\pm1.35$ | **$10.49\pm0.68$** | `SW-UCB` recovers in $64.2$ units vs. $287.1$ (`D-UCB`); `Uniform` recovers in $24.3$ at $32.42$ p99 |
 | **HTTP: Pareto $\alpha=1.5$** (`mean ± std`) | $151.96\pm95.77$ | $307.29\pm245.12$ | **$84.14\pm49.57$** | `SW-UCB` avoids tail poisoning ($96.44\%$ TCP reuse) |
 | **HTTP: Mixed `/fast` + `/heavy`** (`mean ± std`) | $81.95\pm8.92$ | $59.61\pm5.04$ | **$20.29\pm1.15$** | Per-path `D-UCB` removes cross-route variance |
 

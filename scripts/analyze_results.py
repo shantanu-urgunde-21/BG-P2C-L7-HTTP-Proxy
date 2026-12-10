@@ -163,6 +163,8 @@ def _agg(rows: list[dict[str, Any]], key: str) -> dict[str, float]:
         "mean": float(np.mean(vals)),
         "std": float(np.std(vals, ddof=1)) if len(vals) > 1 else 0.0,
         "median": float(np.median(vals)),
+        "min": float(np.min(vals)),
+        "max": float(np.max(vals)),
     }
 
 
@@ -235,22 +237,27 @@ def make_figure(summary: dict[str, Any], out_png: Path) -> None:
     ax2_twin = ax2.twinx()
     b1 = ax2.bar(x_b - 0.18, [r["p99_units"]["mean"] for r in ns], 0.35, label="p99 Sojourn", color="#4c72b0")
     b2 = ax2_twin.bar(x_b + 0.18, [r["rec_time_units"]["mean"] for r in ns], 0.35, label="RecTime", color="#55a868")
+    ax2.set_ylim(0, 40)
+    ax2_twin.set_ylim(0, 360)
     ax2.set_title("(b) Non-Stationary Shifts: p99 vs. Recovery Time")
     ax2.set_ylabel("p99 Sojourn (units)", color="#4c72b0")
     ax2_twin.set_ylabel("Recovery Time (units)", color="#55a868")
     ax2.set_xticks(x_b)
     ax2.set_xticklabels([r["name"].replace("BG-P2C ", "BG\n") for r in ns], fontsize=7.8)
     ax2.grid(True, axis="y", alpha=0.3)
-    ax2.legend([b1, b2], ["p99 Sojourn", "Recovery Time"], loc="upper right", fontsize=8)
+    ax2.legend([b1, b2], ["p99 Sojourn", "Recovery Time"], loc="upper left", framealpha=0.92, fontsize=8)
 
     # (c) Pareto alpha=1.5 p99
     par = summary["pareto15"]
     x_c = np.arange(len(par))
-    ax3.bar(x_c, [r["p99_units"]["mean"] for r in par], yerr=[r["p99_units"]["std"] for r in par],
+    meds = np.asarray([r["p99_units"]["median"] for r in par], dtype=np.float64)
+    mins = np.asarray([r["p99_units"]["min"] for r in par], dtype=np.float64)
+    maxs = np.asarray([r["p99_units"]["max"] for r in par], dtype=np.float64)
+    ax3.bar(x_c, meds, yerr=[meds - mins, maxs - meds],
             color=["#d62728", "#ff7f0e", "#2ca02c", "#17becf"], capsize=3)
     ax3.set_yscale("log")
-    ax3.set_title("(c) Heavy-Tailed Pareto ($\\alpha=1.5$): p99 Sojourn (log)")
-    ax3.set_ylabel("p99 Sojourn (units)")
+    ax3.set_title("(c) Heavy-Tailed Pareto ($\\alpha=1.5$): Median p99 (min–max)")
+    ax3.set_ylabel("Median p99 Sojourn (units, log)")
     ax3.set_xticks(x_c)
     ax3.set_xticklabels([r["name"].replace(" (RegB ", "\n(") for r in par], fontsize=8)
     ax3.grid(True, axis="y", alpha=0.3)
